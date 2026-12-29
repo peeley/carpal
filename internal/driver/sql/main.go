@@ -19,7 +19,7 @@ import (
 )
 
 type SQLClient interface {
-	QueryRow(query string, args ...interface{}) *sql.Row
+	QueryRow(query string, args ...any) *sql.Row
 	Close() error
 }
 
@@ -68,7 +68,7 @@ func (d *sqlDriver) GetResource(name string) (*resource.Resource, error) {
 	}
 
 	columns := make([]sql.NullString, len(d.Configuration.DatabaseConfiguration.ColumnNames))
-	columnPointers := make([]interface{}, len(columns))
+	columnPointers := make([]any, len(columns))
 	for i := range columns {
 		columnPointers[i] = &columns[i]
 	}
