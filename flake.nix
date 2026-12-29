@@ -7,7 +7,7 @@
   outputs = { self, nixpkgs }:
     let
       version = "0.0.1";
-      supportedSystems = [ "x86_64-linux" "x86_64-darwin" "aarch64-linux" "aarch64-darwin" ];
+      supportedSystems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
       nixpkgsFor = forAllSystems (system: import nixpkgs { inherit system; });
     in
@@ -16,7 +16,7 @@
         let
           pkgs = nixpkgsFor.${system};
         in
-        {
+        rec {
           carpal = pkgs.buildGoModule {
             pname = "carpal";
             inherit version;
@@ -34,11 +34,13 @@
             # remeber to bump this hash when your dependencies change.
             #vendorSha256 = pkgs.lib.fakeSha256;
 
-            vendorSha256 = null;
+            vendorHash = null;
           };
+
+          default = carpal;
         });
       devShells = forAllSystems (system:
-        let 
+        let
           pkgs = nixpkgsFor.${system};
         in
         {
@@ -51,9 +53,5 @@
             ];
           };
         });
-      # The default package for 'nix build'. This makes sense if the
-      # flake provides only one package or there is a clear "main"
-      # package.
-      defaultPackage = forAllSystems (system: self.packages.${system}.carpal);
     };
 }
