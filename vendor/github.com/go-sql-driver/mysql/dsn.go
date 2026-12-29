@@ -15,9 +15,11 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"net"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,10 +27,10 @@ import (
 )
 
 var (
-	errInvalidDSNUnescaped       = errors.New("invalid DSN: did you forget to escape a param value?")
-	errInvalidDSNAddr            = errors.New("invalid DSN: network address not terminated (missing closing brace)")
-	errInvalidDSNNoSlash         = errors.New("invalid DSN: missing the slash separating the database name")
-	errInvalidDSNUnsafeCollation = errors.New("invalid DSN: interpolateParams can not be used with unsafe collations")
+	errInvalidDSNUnescaped = errors.New("invalid DSN: did you forget to escape a param value?")
+	errInvalidDSNAddr      = errors.New("invalid DSN: network address not terminated (missing closing brace)")
+	errInvalidDSNNoSlash   = errors.New("invalid DSN: missing the slash separating the database name")
+	errUnsafeCharset       = errors.New("interpolateParams cannot be used with unsafe charsets")
 )
 
 // Config is a configuration parsed from a DSN string.
@@ -42,9 +44,9 @@ type Config struct {
 	Net                  string            // Network (e.g. "tcp", "tcp6", "unix". default: "tcp")
 	Addr                 string            // Address (default: "127.0.0.1:3306" for "tcp" and "/tmp/mysql.sock" for "unix")
 	DBName               string            // Database name
-	Params               map[string]string // Connection parameters
+	Params               map[string]string // Connection parameters. Use Apply(AddParam(...)) to preserve insertion order.
 	ConnectionAttributes string            // Connection Attributes, comma-delimited string of user-defined "key:value" pairs
-	Collation            string            // Connection collation
+	Collation            string            // Connection collation. When set, this will be set in SET NAMES <charset> COLLATE <collation> query
 	Loc                  *time.Location    // Location for time.Time values
 	MaxAllowedPacket     int               // Max packet size allowed
 	ServerPubKey         string            // Server public key name
@@ -54,6 +56,8 @@ type Config struct {
 	ReadTimeout          time.Duration     // I/O read timeout
 	WriteTimeout         time.Duration     // I/O write timeout
 	Logger               Logger            // Logger
+	// DialFunc specifies the dial function for creating connections
+	DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	// boolean fields
 
@@ -70,11 +74,19 @@ type Config struct {
 	ParseTime                bool // Parse time values to time.Time
 	RejectReadOnly           bool // Reject read-only connections
 
-	// unexported fields. new options should be come here
+	// unexported fields. new options should be come here.
+	// boolean first. alphabetical order.
 
-	beforeConnect func(context.Context, *Config) error // Invoked before a connection is established
-	pubKey        *rsa.PublicKey                       // Server public key
-	timeTruncate  time.Duration                        // Truncate time.Time values to the specified duration
+	compress       bool // Enable compression
+	tinyInt1IsBool bool // Treat signed TINYINT(1) as boolean
+
+	beforeConnect     func(context.Context, *Config) error // Invoked before a connection is established
+	encodedAttributes string                               // Encoded connection attributes
+	openIDToken       string                               // OpenID Connect token; never included in the DSN
+	paramOrder        []string                             // Order of connection parameters parsed from the DSN
+	pubKey            *rsa.PublicKey                       // Server public key
+	timeTruncate      time.Duration                        // Truncate time.Time values to the specified duration
+	charsets          []string                             // Connection charset. When set, this will be set in SET NAMES <charset> query
 }
 
 // Functional Options Pattern
@@ -90,7 +102,6 @@ func NewConfig() *Config {
 		AllowNativePasswords: true,
 		CheckConnLiveness:    true,
 	}
-
 	return cfg
 }
 
@@ -105,6 +116,27 @@ func (c *Config) Apply(opts ...Option) error {
 	return nil
 }
 
+// AddParam adds a connection parameter.
+//
+// Parameters added with AddParam retain their order in [Config.FormatDSN] and
+// are applied to the connection in that order. If name already exists, it is
+// moved to the end of the parameter order.
+func AddParam(name, value string) Option {
+	return func(cfg *Config) error {
+		params := cfg.orderedParams()
+		if i := slices.Index(params, name); i >= 0 {
+			params = slices.Delete(params, i, i+1)
+		}
+
+		if cfg.Params == nil {
+			cfg.Params = make(map[string]string)
+		}
+		cfg.Params[name] = value
+		cfg.paramOrder = append(params, name)
+		return nil
+	}
+}
+
 // TimeTruncate sets the time duration to truncate time.Time values in
 // query parameters.
 func TimeTruncate(d time.Duration) Option {
@@ -114,10 +146,61 @@ func TimeTruncate(d time.Duration) Option {
 	}
 }
 
+// OIDCToken sets the JWT for OpenID Connect authentication.
+// Empty tokens return ErrOpenIDConnectToken without changing the configuration.
+// Use [BeforeConnect] to refresh the token with cfg.Apply(OIDCToken(token)).
+// The token is omitted from [Config.FormatDSN]. OIDC requires driver-managed TLS
+// with application-configured server verification and rejects authentication switches.
+func OIDCToken(token string) Option {
+	return func(cfg *Config) error {
+		if token == "" {
+			return ErrOpenIDConnectToken
+		}
+		cfg.openIDToken = token
+		return nil
+	}
+}
+
 // BeforeConnect sets the function to be invoked before a connection is established.
+// If the function changes [Config.Addr] while [Config.TLS] is non-nil and its
+// InsecureSkipVerify field is false, it must also update ServerName to match
+// the hostname in the new address.
 func BeforeConnect(fn func(context.Context, *Config) error) Option {
 	return func(cfg *Config) error {
 		cfg.beforeConnect = fn
+		return nil
+	}
+}
+
+// EnableCompression enables compression. Import mysql/zstd to prefer zstd when
+// supported by the server; otherwise connections use zlib when supported.
+func EnableCompression(yes bool) Option {
+	return func(cfg *Config) error {
+		cfg.compress = yes
+		return nil
+	}
+}
+
+// TinyInt1IsBool controls whether signed TINYINT(1) columns are treated as boolean.
+// It is disabled by default.
+func TinyInt1IsBool(yes bool) Option {
+	return func(cfg *Config) error {
+		cfg.tinyInt1IsBool = yes
+		return nil
+	}
+}
+
+// Charset sets the connection charset and collation.
+//
+// charset is the connection charset.
+// collation is the connection collation. It can be null or empty string.
+//
+// When collation is not specified, `SET NAMES <charset>` command is sent when the connection is established.
+// When collation is specified, `SET NAMES <charset> COLLATE <collation>` command is sent when the connection is established.
+func Charset(charset, collation string) Option {
+	return func(cfg *Config) error {
+		cfg.charsets = []string{charset}
+		cfg.Collation = collation
 		return nil
 	}
 }
@@ -127,12 +210,11 @@ func (cfg *Config) Clone() *Config {
 	if cp.TLS != nil {
 		cp.TLS = cfg.TLS.Clone()
 	}
-	if len(cp.Params) > 0 {
+	if cp.Params != nil {
 		cp.Params = make(map[string]string, len(cfg.Params))
-		for k, v := range cfg.Params {
-			cp.Params[k] = v
-		}
+		maps.Copy(cp.Params, cfg.Params)
 	}
+	cp.paramOrder = slices.Clone(cfg.paramOrder)
 	if cfg.pubKey != nil {
 		cp.pubKey = &rsa.PublicKey{
 			N: new(big.Int).Set(cfg.pubKey.N),
@@ -142,9 +224,28 @@ func (cfg *Config) Clone() *Config {
 	return &cp
 }
 
+// checkUnsafeCharset returns an error if interpolateParams is used with a
+// charset that is unsafe for backslash escaping.
+func (cfg *Config) checkUnsafeCharset() error {
+	if !cfg.InterpolateParams {
+		return nil
+	}
+	if cfg.Collation != "" && isUnsafeCollation(cfg.Collation) {
+		return errUnsafeCharset
+	}
+	// Every charset is checked, not only the first, because the fallbacks
+	// are used when the preceding ones fail.
+	for _, cs := range cfg.charsets {
+		if isUnsafeCharset(cs) {
+			return errUnsafeCharset
+		}
+	}
+	return nil
+}
+
 func (cfg *Config) normalize() error {
-	if cfg.InterpolateParams && cfg.Collation != "" && unsafeCollations[cfg.Collation] {
-		return errInvalidDSNUnsafeCollation
+	if err := cfg.checkUnsafeCharset(); err != nil {
+		return err
 	}
 
 	// Set default network if empty
@@ -202,6 +303,7 @@ func (cfg *Config) normalize() error {
 	if cfg.Logger == nil {
 		cfg.Logger = defaultLogger
 	}
+	cfg.encodedAttributes = encodeConnectionAttributes(cfg)
 
 	return nil
 }
@@ -237,13 +339,19 @@ func (cfg *Config) FormatDSN() string {
 	}
 
 	// [protocol[(address)]]
-	if len(cfg.Net) > 0 {
-		buf.WriteString(cfg.Net)
-		if len(cfg.Addr) > 0 {
-			buf.WriteByte('(')
-			buf.WriteString(cfg.Addr)
-			buf.WriteByte(')')
+	if len(cfg.Addr) > 0 {
+		net := cfg.Net
+		if net == "" {
+			net = "tcp"
 		}
+		buf.WriteString(net)
+		buf.WriteByte('(')
+		buf.WriteString(cfg.Addr)
+		buf.WriteByte(')')
+	} else if cfg.Net != "" && cfg.Net != "tcp" {
+		// Preserve an explicit non-default protocol when there's no
+		// address, so e.g. Net="unix" still round-trips.
+		buf.WriteString(cfg.Net)
 	}
 
 	// /dbname
@@ -282,12 +390,24 @@ func (cfg *Config) FormatDSN() string {
 		writeDSNParam(&buf, &hasParam, "clientFoundRows", "true")
 	}
 
+	if charsets := cfg.charsets; len(charsets) > 0 {
+		writeDSNParam(&buf, &hasParam, "charset", strings.Join(charsets, ","))
+	}
+
 	if col := cfg.Collation; col != "" {
 		writeDSNParam(&buf, &hasParam, "collation", col)
 	}
 
 	if cfg.ColumnsWithAlias {
 		writeDSNParam(&buf, &hasParam, "columnsWithAlias", "true")
+	}
+
+	if cfg.ConnectionAttributes != "" {
+		writeDSNParam(&buf, &hasParam, "connectionAttributes", url.QueryEscape(cfg.ConnectionAttributes))
+	}
+
+	if cfg.compress {
+		writeDSNParam(&buf, &hasParam, "compress", "true")
 	}
 
 	if cfg.InterpolateParams {
@@ -308,6 +428,10 @@ func (cfg *Config) FormatDSN() string {
 
 	if cfg.timeTruncate > 0 {
 		writeDSNParam(&buf, &hasParam, "timeTruncate", cfg.timeTruncate.String())
+	}
+
+	if cfg.tinyInt1IsBool {
+		writeDSNParam(&buf, &hasParam, "tinyInt1IsBool", "true")
 	}
 
 	if cfg.ReadTimeout > 0 {
@@ -339,18 +463,37 @@ func (cfg *Config) FormatDSN() string {
 	}
 
 	// other params
-	if cfg.Params != nil {
-		var params []string
-		for param := range cfg.Params {
-			params = append(params, param)
-		}
-		sort.Strings(params)
-		for _, param := range params {
-			writeDSNParam(&buf, &hasParam, param, url.QueryEscape(cfg.Params[param]))
-		}
+	for _, param := range cfg.orderedParams() {
+		writeDSNParam(&buf, &hasParam, param, url.QueryEscape(cfg.Params[param]))
 	}
 
 	return buf.String()
+}
+
+// orderedParams returns connection parameter names in their recorded order,
+// followed by any names added directly to Config.Params in sorted order.
+func (cfg *Config) orderedParams() []string {
+	params := make([]string, 0, len(cfg.Params))
+	seen := make(map[string]struct{}, len(cfg.Params))
+	for _, param := range cfg.paramOrder {
+		if _, ok := cfg.Params[param]; !ok {
+			continue
+		}
+		if _, ok := seen[param]; ok {
+			continue
+		}
+		params = append(params, param)
+		seen[param] = struct{}{}
+	}
+
+	unordered := make([]string, 0, len(cfg.Params)-len(params))
+	for param := range cfg.Params {
+		if _, ok := seen[param]; !ok {
+			unordered = append(unordered, param)
+		}
+	}
+	sort.Strings(unordered)
+	return append(params, unordered...)
 }
 
 // ParseDSN parses the DSN string to a Config
@@ -374,7 +517,7 @@ func ParseDSN(dsn string) (cfg *Config, err error) {
 					if dsn[j] == '@' {
 						// username[:password]
 						// Find the first ':' in dsn[:j]
-						for k = 0; k < j; k++ {
+						for k = 0; k < j; k++ { // We cannot use k = range j here, because we use dsn[:k] below
 							if dsn[k] == ':' {
 								cfg.Passwd = dsn[k+1 : j]
 								break
@@ -437,7 +580,7 @@ func ParseDSN(dsn string) (cfg *Config, err error) {
 // parseDSNParams parses the DSN "query string"
 // Values must be url.QueryEscape'ed
 func parseDSNParams(cfg *Config, params string) (err error) {
-	for _, v := range strings.Split(params, "&") {
+	for v := range strings.SplitSeq(params, "&") {
 		key, value, found := strings.Cut(v, "=")
 		if !found {
 			continue
@@ -501,6 +644,10 @@ func parseDSNParams(cfg *Config, params string) (err error) {
 				return errors.New("invalid bool value: " + value)
 			}
 
+		// charset
+		case "charset":
+			cfg.charsets = strings.Split(value, ",")
+
 		// Collation
 		case "collation":
 			cfg.Collation = value
@@ -514,7 +661,11 @@ func parseDSNParams(cfg *Config, params string) (err error) {
 
 		// Compression
 		case "compress":
-			return errors.New("compression not implemented yet")
+			var isBool bool
+			cfg.compress, isBool = readBool(value)
+			if !isBool {
+				return errors.New("invalid bool value: " + value)
+			}
 
 		// Enable client side placeholder substitution
 		case "interpolateParams":
@@ -550,13 +701,6 @@ func parseDSNParams(cfg *Config, params string) (err error) {
 				return errors.New("invalid bool value: " + value)
 			}
 
-		// time.Time truncation
-		case "timeTruncate":
-			cfg.timeTruncate, err = time.ParseDuration(value)
-			if err != nil {
-				return fmt.Errorf("invalid timeTruncate value: %v, error: %w", value, err)
-			}
-
 		// I/O read Timeout
 		case "readTimeout":
 			cfg.ReadTimeout, err = time.ParseDuration(value)
@@ -589,6 +733,21 @@ func parseDSNParams(cfg *Config, params string) (err error) {
 			cfg.Timeout, err = time.ParseDuration(value)
 			if err != nil {
 				return
+			}
+
+		// time.Time truncation
+		case "timeTruncate":
+			cfg.timeTruncate, err = time.ParseDuration(value)
+			if err != nil {
+				return fmt.Errorf("invalid timeTruncate value: %v, error: %w", value, err)
+			}
+
+		// Treat TINYINT(1) as boolean
+		case "tinyInt1IsBool":
+			var isBool bool
+			cfg.tinyInt1IsBool, isBool = readBool(value)
+			if !isBool {
+				return errors.New("invalid bool value: " + value)
 			}
 
 		// TLS-Encryption
@@ -631,14 +790,23 @@ func parseDSNParams(cfg *Config, params string) (err error) {
 			cfg.ConnectionAttributes = connectionAttributes
 
 		default:
+			value, err = url.QueryUnescape(value)
+			if err != nil {
+				return
+			}
+
 			// lazy init
 			if cfg.Params == nil {
 				cfg.Params = make(map[string]string)
 			}
 
-			if cfg.Params[key], err = url.QueryUnescape(value); err != nil {
-				return
+			// Keep the last occurrence of a duplicate parameter, matching the
+			// existing map semantics, and place it at its last position.
+			if i := slices.Index(cfg.paramOrder, key); i >= 0 {
+				cfg.paramOrder = slices.Delete(cfg.paramOrder, i, i+1)
 			}
+			cfg.Params[key] = value
+			cfg.paramOrder = append(cfg.paramOrder, key)
 		}
 	}
 

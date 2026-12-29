@@ -10,7 +10,10 @@ package mysql
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql/driver"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"strconv"
@@ -18,8 +21,7 @@ import (
 )
 
 type connector struct {
-	cfg               *Config // immutable private copy.
-	encodedAttributes string  // Encoded connection attributes.
+	cfg *Config // immutable private copy.
 }
 
 func encodeConnectionAttributes(cfg *Config) string {
@@ -41,7 +43,7 @@ func encodeConnectionAttributes(cfg *Config) string {
 	}
 
 	// user-defined connection attributes
-	for _, connAttr := range strings.Split(cfg.ConnectionAttributes, ",") {
+	for connAttr := range strings.SplitSeq(cfg.ConnectionAttributes, ",") {
 		k, v, found := strings.Cut(connAttr, ":")
 		if !found {
 			continue
@@ -54,10 +56,8 @@ func encodeConnectionAttributes(cfg *Config) string {
 }
 
 func newConnector(cfg *Config) *connector {
-	encodedAttributes := encodeConnectionAttributes(cfg)
 	return &connector{
-		cfg:               cfg,
-		encodedAttributes: encodedAttributes,
+		cfg: cfg,
 	}
 }
 
@@ -74,6 +74,15 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
+		// beforeConnect may have changed the charset, collation, or InterpolateParams.
+		if err = cfg.checkUnsafeCharset(); err != nil {
+			return nil, err
+		}
+		cfg.encodedAttributes = encodeConnectionAttributes(cfg)
+	}
+
+	if cfg.openIDToken != "" && cfg.TLS == nil {
+		return nil, ErrOpenIDConnectTLS
 	}
 
 	// New mysqlConn
@@ -82,25 +91,29 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 		maxWriteSize:     maxPacketSize - 1,
 		closech:          make(chan struct{}),
 		cfg:              cfg,
-		connector:        c,
 	}
 	mc.parseTime = mc.cfg.ParseTime
 
 	// Connect to Server
-	dialsLock.RLock()
-	dial, ok := dials[mc.cfg.Net]
-	dialsLock.RUnlock()
-	if ok {
-		dctx := ctx
-		if mc.cfg.Timeout > 0 {
-			var cancel context.CancelFunc
-			dctx, cancel = context.WithTimeout(ctx, c.cfg.Timeout)
-			defer cancel()
-		}
-		mc.netConn, err = dial(dctx, mc.cfg.Addr)
+	dctx := ctx
+	if mc.cfg.Timeout > 0 {
+		var cancel context.CancelFunc
+		dctx, cancel = context.WithTimeout(ctx, mc.cfg.Timeout)
+		defer cancel()
+	}
+
+	if mc.cfg.DialFunc != nil {
+		mc.netConn, err = mc.cfg.DialFunc(dctx, mc.cfg.Net, mc.cfg.Addr)
 	} else {
-		nd := net.Dialer{Timeout: mc.cfg.Timeout}
-		mc.netConn, err = nd.DialContext(ctx, mc.cfg.Net, mc.cfg.Addr)
+		dialsLock.RLock()
+		dial, ok := dials[mc.cfg.Net]
+		dialsLock.RUnlock()
+		if ok {
+			mc.netConn, err = dial(dctx, mc.cfg.Addr)
+		} else {
+			nd := net.Dialer{}
+			mc.netConn, err = nd.DialContext(dctx, mc.cfg.Net, mc.cfg.Addr)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -110,7 +123,7 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	// Enable TCP Keepalives on TCP connections
 	if tc, ok := mc.netConn.(*net.TCPConn); ok {
 		if err := tc.SetKeepAlive(true); err != nil {
-			c.cfg.Logger.Print(err)
+			mc.cfg.Logger.Print(err)
 		}
 	}
 
@@ -122,14 +135,10 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	}
 	defer mc.finish()
 
-	mc.buf = newBuffer(mc.netConn)
-
-	// Set I/O timeouts
-	mc.buf.timeout = mc.cfg.ReadTimeout
-	mc.writeTimeout = mc.cfg.WriteTimeout
+	mc.buf = newBuffer()
 
 	// Reading Handshake Initialization Packet
-	authData, plugin, err := mc.readHandshakePacket()
+	authData, serverCapabilities, serverExtCapabilities, plugin, err := mc.readHandshakePacket()
 	if err != nil {
 		mc.cleanup()
 		return nil, err
@@ -138,33 +147,83 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if plugin == "" {
 		plugin = defaultAuthPlugin
 	}
+	if mc.cfg.TLS != nil && serverCapabilities&clientSSL == 0 && (!mc.cfg.AllowFallbackToPlaintext || cfg.openIDToken != "") {
+		mc.cleanup()
+		return nil, ErrNoTLS
+	}
 
-	// Send Client Authentication Packet
-	authResp, err := mc.auth(authData, plugin)
-	if err != nil {
-		// try the default auth plugin, if using the requested plugin failed
-		c.cfg.Logger.Print("could not use requested auth plugin '"+plugin+"': ", err.Error())
-		plugin = defaultAuthPlugin
-		authResp, err = mc.auth(authData, plugin)
-		if err != nil {
+	if cfg.openIDToken != "" {
+		plugin = openIDConnectPlugin
+		if serverCapabilities&(clientPluginAuth|clientPluginAuthLenEncClientData) != clientPluginAuth|clientPluginAuthLenEncClientData {
+			mc.cleanup()
+			return nil, ErrOpenIDConnectCapabilities
+		}
+	}
+
+	// Establish TLS before starting the authentication plugin, so its context
+	// describes the transport that will actually carry its responses.
+	mc.initCapabilities(serverCapabilities, serverExtCapabilities)
+	tlsEstablished := false
+	if mc.capabilities&clientSSL != 0 {
+		if err := mc.writeSSLRequestPacket(); err != nil {
 			mc.cleanup()
 			return nil, err
 		}
+		tlsConn := tls.Client(mc.netConn, mc.cfg.TLS)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			mc.cleanup()
+			if cerr := mc.canceled.Value(); cerr != nil {
+				return nil, cerr
+			}
+			return nil, err
+		}
+		mc.netConn = tlsConn
+		tlsEstablished = true
 	}
+
+	auth := newAuthContext(mc.cfg, mc.cfg.Passwd, tlsEstablished)
+	var authPlugin AuthPlugin
+	var authResp []byte
+	if cfg.openIDToken != "" {
+		authPlugin = &openIDConnectAuthPlugin{token: cfg.openIDToken}
+		authResp, err = authPlugin.InitAuth(ctx, authData, auth)
+	} else {
+		authPlugin, authResp, err = mc.initAuth(ctx, plugin, authData, auth)
+		// The greeting names the server's default plugin, not necessarily the
+		// connecting account's plugin. If it is unavailable or disabled, advertise
+		// our default and let the server select the account's plugin with a switch.
+		// Do not hide cancellation or errors from a plugin that actually ran.
+		if err != nil && plugin != defaultAuthPlugin && ctx.Err() == nil && authPlugin == nil &&
+			(errors.Is(err, ErrUnknownPlugin) || errors.Is(err, ErrOldPassword) || errors.Is(err, ErrCleartextPassword)) {
+			mc.cfg.Logger.Print("could not use requested auth plugin '"+plugin+"': ", err.Error())
+			plugin = defaultAuthPlugin
+			authPlugin, authResp, err = mc.initAuth(ctx, plugin, authData, auth)
+		}
+	}
+	if err != nil {
+		mc.cleanup()
+		return nil, err
+	}
+
 	if err = mc.writeHandshakeResponsePacket(authResp, plugin); err != nil {
 		mc.cleanup()
 		return nil, err
 	}
 
 	// Handle response to auth packet, switch methods if possible
-	if err = mc.handleAuthResult(authData, plugin); err != nil {
+	if err = mc.handleAuthResult(ctx, authData, authPlugin, auth); err != nil {
 		// Authentication failed and MySQL has already closed the connection
-		// (https://dev.mysql.com/doc/internals/en/authentication-fails.html).
+		// (https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_connection_phase.html#sect_protocol_connection_phase_fast_path_fails).
 		// Do not send COM_QUIT, just cleanup and return the error.
 		mc.cleanup()
 		return nil, err
 	}
 
+	// compression is enabled after auth, not right after sending handshake response.
+	if mc.capabilities&(clientCompress|clientZstdCompression) != 0 {
+		mc.compress = true
+		mc.compIO = newCompIO(mc)
+	}
 	if mc.cfg.MaxAllowedPacket > 0 {
 		mc.maxAllowedPacket = mc.cfg.MaxAllowedPacket
 	} else {
@@ -174,10 +233,34 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 			mc.Close()
 			return nil, err
 		}
-		mc.maxAllowedPacket = stringToInt(maxap) - 1
+		n, err := strconv.Atoi(maxap)
+		if err != nil {
+			mc.Close()
+			return nil, fmt.Errorf("invalid max_allowed_packet value (%q): %w", maxap, err)
+		}
+		mc.maxAllowedPacket = n - 1
 	}
 	if mc.maxAllowedPacket < maxPacketSize {
 		mc.maxWriteSize = mc.maxAllowedPacket
+	}
+
+	// Charset: character_set_connection, character_set_client, character_set_results
+	if len(mc.cfg.charsets) > 0 {
+		for _, cs := range mc.cfg.charsets {
+			// ignore errors here - a charset may not exist
+			if mc.cfg.Collation != "" {
+				err = mc.exec("SET NAMES " + cs + " COLLATE " + mc.cfg.Collation)
+			} else {
+				err = mc.exec("SET NAMES " + cs)
+			}
+			if err == nil {
+				break
+			}
+		}
+		if err != nil {
+			mc.Close()
+			return nil, err
+		}
 	}
 
 	// Handle DSN Params
